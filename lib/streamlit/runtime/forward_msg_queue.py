@@ -124,6 +124,15 @@ class ForwardMsgQueue:
         fragment or belonging to a fragment not in fragment_ids_this_run will be
         preserved to prevent clearing messages unrelated to the running fragments.
 
+        A fragment-scoped clear never filters a finished full-app run that is
+        still waiting to be flushed: that run's ``script_finished`` keeps its
+        ``FINISHED_SUCCESSFULLY`` status, so the browser would treat the run as
+        complete even though the dropped fragment deltas (including the block
+        containers the next run's fragment deltas attach to) never arrive
+        (issue #18180). Everything up to and including the last successful
+        full-run finish is kept as-is, and the fragment filter only applies to
+        the messages that follow it.
+
         Retained ``script_finished`` messages may be downgraded to
         ``FINISHED_EARLY_FOR_RERUN`` or annotated with the fragments whose output
         this clear dropped; see ``_update_script_finished_message``.
@@ -137,8 +146,13 @@ class ForwardMsgQueue:
             # script_finished, so this holds the fragments whose output was
             # dropped from the run that finishes next.
             dropped_fragment_ids: set[str] = set()
-            for msg in self._queue:
-                if not _is_retained_on_clear(msg, fragment_ids_this_run):
+            filter_from = _finished_full_run_prefix_len(
+                self._queue, fragment_ids_this_run
+            )
+            for index, msg in enumerate(self._queue):
+                if index >= filter_from and not _is_retained_on_clear(
+                    msg, fragment_ids_this_run
+                ):
                     dropped_fragment_ids.add(msg.delta.fragment_id)
                     continue
                 if msg.WhichOneof("type") == "new_session":
@@ -276,6 +290,36 @@ def _is_retained_on_clear(
         fragment_ids_this_run is not None
         and msg.delta.fragment_id not in fragment_ids_this_run
     )
+
+
+def _finished_full_run_prefix_len(
+    queue: list[ForwardMsg], fragment_ids_this_run: list[str] | None
+) -> int:
+    """Queue prefix length a fragment-scoped clear must not filter.
+
+    A fragment-scoped clear drops the deltas of the fragments that are about
+    to rerun. Those deltas can belong to a finished full-app run that has not
+    been flushed yet, and that run's ``script_finished`` keeps its
+    ``FINISHED_SUCCESSFULLY`` status (a fragment clear never rewrites it).
+    Delivering such a run without its fragment deltas leaves the browser with
+    an incomplete tree it believes to be complete: the next run's fragment
+    deltas then reference block containers that never arrived (issue #18180).
+
+    The finished full run must instead reach the browser whole, so everything
+    up to and including the last ``FINISHED_SUCCESSFULLY`` is kept unfiltered.
+    Returns 0 (nothing protected) for a full-app clear or when the queue holds
+    no successful full-run finish.
+    """
+    if not fragment_ids_this_run:
+        return 0
+    for index in range(len(queue) - 1, -1, -1):
+        msg = queue[index]
+        if (
+            msg.WhichOneof("type") == "script_finished"
+            and msg.script_finished == ForwardMsg.FINISHED_SUCCESSFULLY
+        ):
+            return index + 1
+    return 0
 
 
 def _update_script_finished_message(

@@ -363,6 +363,11 @@ class ForwardMsgQueueTest(unittest.TestCase):
         messages belonging to those fragment_ids should be cleared or in other words,
         all other delta messages not belonging to one of the passed fragment ids, should
         be preserved.
+
+        Deltas of a finished full-app run are preserved even when they belong to
+        the running fragments: the run's successful finish is retained, so its
+        output must reach the browser whole (issue #18180). The filter only
+        applies to the messages that follow the finished run.
         """
         fmq = ForwardMsgQueue()
 
@@ -398,12 +403,17 @@ class ForwardMsgQueueTest(unittest.TestCase):
         )
         unrelated_fragment_delta.delta.fragment_id = "unrelated_fragment_id"
 
+        next_run_new_session_msg = copy.deepcopy(NEW_SESSION_MSG)
+
         fmq.enqueue(NEW_SESSION_MSG)
-        fmq.enqueue(current_fragment_delta1)
-        fmq.enqueue(current_fragment_delta2)
         fmq.enqueue(unrelated_fragment_delta)
         fmq.enqueue(TEXT_DELTA_MSG1)  # no fragment id
         fmq.enqueue(script_finished_msg)
+        # A later, still unfinished run of the current fragments. Only its
+        # deltas are candidates for the fragment-scoped filter.
+        fmq.enqueue(next_run_new_session_msg)
+        fmq.enqueue(current_fragment_delta1)
+        fmq.enqueue(current_fragment_delta2)
         fmq.enqueue(session_status_changed_msg)
         fmq.enqueue(parent_msg)
 
@@ -424,6 +434,7 @@ class ForwardMsgQueueTest(unittest.TestCase):
             unrelated_fragment_delta,
             TEXT_DELTA_MSG1,
             expected_new_finished_message,
+            next_run_new_session_msg,
             session_status_changed_msg,
             parent_msg,
         ]
@@ -431,6 +442,98 @@ class ForwardMsgQueueTest(unittest.TestCase):
 
         fmq.clear()
         assert fmq._queue == []
+
+    def test_fragment_clear_keeps_finished_full_run_whole(self):
+        """A fragment clear must not drop a finished full run's fragment deltas.
+
+        Regression test for issue #18180: the run's finish stays
+        FINISHED_SUCCESSFULLY, so dropping its fragment deltas would deliver an
+        incomplete tree the browser believes to be complete, and the next run's
+        fragment deltas no longer find their block containers.
+        """
+        fmq = ForwardMsgQueue()
+
+        script_finished_msg = ForwardMsg()
+        script_finished_msg.script_finished = (
+            ForwardMsg.ScriptFinishedStatus.FINISHED_SUCCESSFULLY
+        )
+
+        fragment_block = ForwardMsg()
+        fragment_block.metadata.delta_path[:] = make_delta_path(
+            RootContainer.MAIN, (), 1
+        )
+        fragment_block.delta.add_block.vertical.SetInParent()
+        fragment_block.delta.fragment_id = "some_fragment"
+
+        fragment_element = ForwardMsg()
+        fragment_element.metadata.delta_path[:] = make_delta_path(
+            RootContainer.MAIN, (1,), 0
+        )
+        fragment_element.delta.new_element.text.body = "fragment text"
+        fragment_element.delta.fragment_id = "some_fragment"
+
+        fmq.enqueue(NEW_SESSION_MSG)
+        fmq.enqueue(TEXT_DELTA_MSG1)
+        fmq.enqueue(fragment_block)
+        fmq.enqueue(fragment_element)
+        fmq.enqueue(script_finished_msg)
+
+        fmq.clear(retain_lifecycle_msgs=True, fragment_ids_this_run=["some_fragment"])
+
+        # The whole finished run survives the clear, and its finish is
+        # untouched.
+        assert len(fmq._queue) == 5
+        retained_finish = fmq._queue[-1]
+        assert (
+            retained_finish.script_finished
+            == ForwardMsg.ScriptFinishedStatus.FINISHED_SUCCESSFULLY
+        )
+        assert fragment_block in fmq._queue
+        assert fragment_element in fmq._queue
+
+    def test_fragment_clear_filters_rerun_deltas_after_finished_full_run(self):
+        """The full-run guard must not disable the fragment filter entirely:
+        deltas enqueued after the finished full run (a previous, still
+        unflushed run of the same fragments) are still dropped.
+        """
+        fmq = ForwardMsgQueue()
+
+        script_finished_msg = ForwardMsg()
+        script_finished_msg.script_finished = (
+            ForwardMsg.ScriptFinishedStatus.FINISHED_SUCCESSFULLY
+        )
+
+        next_run_new_session_msg = copy.deepcopy(NEW_SESSION_MSG)
+
+        full_run_fragment_delta = ForwardMsg()
+        full_run_fragment_delta.delta.new_element.text.body = "full run output"
+        full_run_fragment_delta.metadata.delta_path[:] = make_delta_path(
+            RootContainer.MAIN, (1,), 0
+        )
+        full_run_fragment_delta.delta.fragment_id = "some_fragment"
+
+        stale_fragment_delta = ForwardMsg()
+        stale_fragment_delta.delta.new_element.text.body = "stale"
+        stale_fragment_delta.metadata.delta_path[:] = make_delta_path(
+            RootContainer.MAIN, (2,), 0
+        )
+        stale_fragment_delta.delta.fragment_id = "some_fragment"
+
+        fmq.enqueue(NEW_SESSION_MSG)
+        fmq.enqueue(TEXT_DELTA_MSG1)
+        fmq.enqueue(full_run_fragment_delta)
+        fmq.enqueue(script_finished_msg)
+        fmq.enqueue(next_run_new_session_msg)
+        fmq.enqueue(stale_fragment_delta)
+
+        fmq.clear(retain_lifecycle_msgs=True, fragment_ids_this_run=["some_fragment"])
+
+        # The finished full run is kept whole, including its own fragment
+        # delta, while the stale rerun's delta is dropped.
+        assert len(fmq._queue) == 5
+        assert full_run_fragment_delta in fmq._queue
+        assert stale_fragment_delta not in fmq._queue
+        assert next_run_new_session_msg in fmq._queue
 
     @staticmethod
     def _fragment_delta(fragment_id: str, delta_path: list[int]) -> ForwardMsg:
